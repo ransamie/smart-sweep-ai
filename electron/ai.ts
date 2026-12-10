@@ -287,6 +287,68 @@ function hashApiKeyForCache(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
 }
 
+interface GeminiModel {
+  name: string;
+  displayName?: string;
+  supportedGenerationMethods?: string[];
+  version?: string;
+}
+
+// Preference ranking for selecting the "best" available model.
+// Higher rank = preferred. Unknown models fall through to generic keyword scoring.
+const MODEL_RANK: Record<string, number> = {
+  'gemini-2.5-pro': 100,
+  'gemini-2.5-flash': 95,
+  'gemini-2.0-flash': 90,
+  'gemini-2.0-flash-lite': 88,
+  'gemini-1.5-pro': 85,
+  'gemini-1.5-flash-8b': 82,
+  'gemini-1.5-flash': 80,
+};
+
+function rankModel(model: string): number {
+  const lower = model.toLowerCase();
+  for (const [key, rank] of Object.entries(MODEL_RANK)) {
+    if (lower === key || lower.startsWith(`${key}-`)) return rank;
+  }
+  if (lower.includes('pro')) return 50;
+  if (lower.includes('flash')) return 45;
+  if (lower.includes('gemini')) return 40;
+  return 0;
+}
+
+/**
+ * Fetches the list of models available for the given API key and returns the
+ * model names that support the `generateContent` method (used by this app).
+ */
+async function fetchAvailableModels(apiKey: string): Promise<string[]> {
+  try {
+    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`, {
+      method: 'GET'
+    });
+    if (!response.ok) return [];
+    const data = await response.json();
+    const models: GeminiModel[] = Array.isArray(data?.models) ? data.models : [];
+    return models
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name).replace(/^models\//, ''));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Returns the best available Gemini models, ranked from best to worst.
+ * Falls back to a safe default list when the live model list cannot be fetched.
+ */
+async function getAvailableModels(apiKey: string): Promise<string[]> {
+  const fetched = await fetchAvailableModels(apiKey);
+  if (fetched.length > 0) {
+    return fetched.sort((a, b) => rankModel(b) - rankModel(a));
+  }
+  return ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'];
+}
+
 async function callGeminiApi(apiKey: string, prompt: string, cacheKey?: string): Promise<string> {
   if (!apiKey) {
     throw new Error('API Key is required to get AI recommendations.');
@@ -299,8 +361,8 @@ async function callGeminiApi(apiKey: string, prompt: string, cacheKey?: string):
     }
   }
 
-  // List of models to try in order
-  const models = ['gemini-2.5-flash', 'gemini-2.5-pro'];
+  // Always select the best available model from the live Gemini model list
+  const models = await getAvailableModels(apiKey);
   let lastErrorMsg = '';
 
   for (let attempt = 0; attempt < models.length; attempt++) {
